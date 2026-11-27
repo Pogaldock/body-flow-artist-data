@@ -1,0 +1,72 @@
+name: densepose-extract
+
+# Builds Meta's detectron2 + DensePose (pinned commit) on GitHub's runners and measures tattoo
+# stroke directions in photos. Only numbers are uploaded as artifacts; no photos are stored.
+on:
+  workflow_dispatch:
+    inputs:
+      n_images:
+        description: "How many photos in total"
+        default: "60"
+      shards:
+        description: "Parallel jobs"
+        default: "4"
+
+env:
+  D2_COMMIT: 247691a1c292654867deb35cabb27f18d75a1363
+  TORCH: "2.3.1"
+  TORCHVISION: "0.18.1"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: python3 -c "import json;print('matrix='+json.dumps(list(range(int('${{ inputs.shards }}')))))" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: wheels
+          key: d2-${{ env.D2_COMMIT }}-torch${{ env.TORCH }}-py310
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with: { repository: facebookresearch/detectron2, ref: "${{ env.D2_COMMIT }}", path: detectron2 }
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          pip install torch==${TORCH} torchvision==${TORCHVISION} --index-url https://download.pytorch.org/whl/cpu
+          pip install wheel ninja
+          MAX_JOBS=4 pip wheel --no-build-isolation --no-deps ./detectron2 -w wheels
+      - uses: actions/upload-artifact@v4
+        with: { name: wheels, path: wheels, retention-days: 3 }
+
+  extract:
+    needs: build
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: facebookresearch/detectron2, ref: "${{ env.D2_COMMIT }}", path: detectron2, sparse-checkout: "projects/DensePose" }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.10" }
+      - uses: actions/download-artifact@v4
+        with: { name: wheels, path: wheels }
+      - name: Install
+        run: |
+          pip install torch==${TORCH} torchvision==${TORCHVISION} --index-url https://download.pytorch.org/whl/cpu
+          pip install wheels/*.whl opencv-python-headless scipy av "numpy<2"
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with: { path: ~/.torch/iopath_cache, key: densepose-r50-s1x }
+      - name: Extract
+        env: { PYTHONPATH: "detectron2/projects/DensePose" }
+        run: python src/extract.py --shard ${{ matrix.shard }} --shards ${{ inputs.shards }} --n-images ${{ inputs.n_images }} --out out
+      - uses: actions/upload-artifact@v4
+        with: { name: "shard-${{ matrix.shard }}", path: out, retention-days: 14 }
