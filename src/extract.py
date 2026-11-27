@@ -83,6 +83,18 @@ def iuv_maps(pred, rgb):
     return I, U, V, len(out)
 
 
+def skin_around(rgb):
+    """Is the surrounding area skin-coloured? Median colour over ~60 px (so ink and seams drop out),
+    then a YCrCb skin range (Chai and Ngan 1999). Clothing edges such as waistbands and cuffs fail it."""
+    h, w = rgb.shape[:2]
+    small = cv2.resize(rgb, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
+    med = cv2.medianBlur(small, 15)
+    ycc = cv2.cvtColor(med, cv2.COLOR_RGB2YCrCb)
+    cr, cb = ycc[:, :, 1].astype(int), ycc[:, :, 2].astype(int)
+    m = ((cr >= 133) & (cr <= 180) & (cb >= 77) & (cb <= 135)).astype(np.uint8)
+    return cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
+
+
 def strokes(rgb, I):
     """Stroke direction (radians, image coords, y down), coherence weight and ink mask."""
     L = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255
@@ -93,7 +105,7 @@ def strokes(rgb, I):
     ref = cv2.medianBlur(fill, 31).astype(np.float32) / 255
     ink = body & ((ref - L) > INK_DARK)
     inner = cv2.erode(body.astype(np.uint8), np.ones((2 * EDGE_BAND + 1, 2 * EDGE_BAND + 1), np.uint8)) > 0
-    ink &= inner
+    ink &= inner & skin_around(rgb)
     near_ink = (cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & inner
     Ls = cv2.GaussianBlur(L, (0, 0), 1.2)
     gx = cv2.Sobel(Ls, cv2.CV_32F, 1, 0, ksize=3); gy = cv2.Sobel(Ls, cv2.CV_32F, 0, 1, ksize=3)
