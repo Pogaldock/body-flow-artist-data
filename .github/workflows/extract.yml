@@ -14,8 +14,8 @@ on:
 
 env:
   D2_COMMIT: 247691a1c292654867deb35cabb27f18d75a1363
-  TORCH: "2.5.1"
-  TORCHVISION: "0.20.1"
+  TORCH: "2.7.1"
+  TORCHVISION: "0.22.1"
 
 jobs:
   build:
