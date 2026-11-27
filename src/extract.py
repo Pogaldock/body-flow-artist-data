@@ -91,7 +91,14 @@ def skin_around(rgb):
     med = cv2.medianBlur(small, 15)
     ycc = cv2.cvtColor(med, cv2.COLOR_RGB2YCrCb)
     cr, cb = ycc[:, :, 1].astype(int), ycc[:, :, 2].astype(int)
-    m = ((cr >= 133) & (cr <= 180) & (cb >= 77) & (cb <= 135)).astype(np.uint8)
+    # black-and-white photos carry no colour to test: keep everything there
+    if np.abs(cr - 128).mean() + np.abs(cb - 128).mean() < 4:
+        return np.ones((h, w), bool)
+    # widened range: dim light and tanned or dark skin; dark ink areas are rescued by dark-but-neutral colour
+    skin = (cr >= 128) & (cr <= 185) & (cb >= 70) & (cb <= 140)
+    y = ycc[:, :, 0].astype(int)
+    neutral_dark = (y < 90) & (np.abs(cr - 128) < 14) & (np.abs(cb - 128) < 14)
+    m = (skin | neutral_dark).astype(np.uint8)
     return cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
 
 
