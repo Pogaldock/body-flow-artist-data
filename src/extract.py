@@ -24,7 +24,8 @@ DATASET = "rlaope/tatvton-tattoo-raw"
 CFG = "detectron2/projects/DensePose/configs/densepose_rcnn_R_50_FPN_s1x.yaml"
 WEIGHTS = "https://dl.fbaipublicfiles.com/densepose/densepose_rcnn_R_50_FPN_s1x/165712039/model_final_162be9.pkl"
 MAX_SIDE = 960
-STRIDE = 4          # sample every 4th pixel
+STRIDE = 6          # sample every 6th pixel
+EDGE_BAND = 12      # ignore this many pixels inside the body outline (the silhouette edge is not ink)
 JAC_STEP = 3        # pixels between neighbours for the chart Jacobian
 INK_DARK = 0.10     # ink = at least this much darker than the local skin (0..1 luminance)
 
@@ -91,7 +92,9 @@ def strokes(rgb, I):
     fill = np.where(body, L8, np.uint8(np.median(L8[body]) if body.any() else 128)).astype(np.uint8)
     ref = cv2.medianBlur(fill, 31).astype(np.float32) / 255
     ink = body & ((ref - L) > INK_DARK)
-    near_ink = cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    inner = cv2.erode(body.astype(np.uint8), np.ones((2 * EDGE_BAND + 1, 2 * EDGE_BAND + 1), np.uint8)) > 0
+    ink &= inner
+    near_ink = (cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & inner
     Ls = cv2.GaussianBlur(L, (0, 0), 1.2)
     gx = cv2.Sobel(Ls, cv2.CV_32F, 1, 0, ksize=3); gy = cv2.Sobel(Ls, cv2.CV_32F, 0, 1, ksize=3)
     jxx = cv2.GaussianBlur(gx * gx, (0, 0), 2.5); jxy = cv2.GaussianBlur(gx * gy, (0, 0), 2.5); jyy = cv2.GaussianBlur(gy * gy, (0, 0), 2.5)
@@ -174,9 +177,8 @@ def main():
     cat = {k: (np.concatenate(v) if v else np.zeros(0)) for k, v in cols.items()}
     np.savez_compressed(os.path.join(a.out, f"shard_{a.shard}.npz"),
                         I=cat["I"].astype(np.uint8), U=cat["U"].astype(np.float16), V=cat["V"].astype(np.float16),
-                        du=cat["du"].astype(np.float32), dv=cat["dv"].astype(np.float32), w=cat["w"].astype(np.float16),
-                        det=cat["det"].astype(np.float32), img=cat["img"].astype(np.int32),
-                        t=cat["t"].astype(np.float16), J=cat["J"].astype(np.float32).reshape(-1, 4))
+                        w=cat["w"].astype(np.float16), img=cat["img"].astype(np.int32),
+                        t=cat["t"].astype(np.float16), J=(cat["J"].astype(np.float32).reshape(-1, 4) * 100).astype(np.float16))
     json.dump(stats, open(os.path.join(a.out, f"stats_{a.shard}.json"), "w"))
     print("done", len(files), "images,", len(cat["I"]), "samples,", f"{time.time() - t0:.0f}s")
 
