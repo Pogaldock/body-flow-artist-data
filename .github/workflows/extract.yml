@@ -14,8 +14,8 @@ on:
 
 env:
   D2_COMMIT: 247691a1c292654867deb35cabb27f18d75a1363
-  TORCH: "2.3.1"
-  TORCHVISION: "0.18.1"
+  TORCH: "2.5.1"
+  TORCHVISION: "0.20.1"
 
 jobs:
   build:
@@ -61,12 +61,22 @@ jobs:
       - name: Install
         run: |
           pip install torch==${TORCH} torchvision==${TORCHVISION} --index-url https://download.pytorch.org/whl/cpu
-          pip install wheels/*.whl opencv-python-headless scipy av "numpy<2"
+          pip install wheels/*.whl opencv-python-headless scipy av "numpy<2" scikit-image==0.24.0 transformers==5.24.1 safetensors
       - name: Cache model weights
         uses: actions/cache@v4
         with: { path: ~/.torch/iopath_cache, key: densepose-r50-s1x }
+      - name: Cache detector models
+        uses: actions/cache@v4
+        with: { path: models, key: gdino-tiny-sam-vit-base-v1 }
+      - name: Download detector models (Grounding DINO tiny, SAM ViT-B; weights only, safetensors)
+        run: |
+          mkdir -p models/gdino models/sam
+          for f in added_tokens.json config.json model.safetensors preprocessor_config.json special_tokens_map.json tokenizer.json tokenizer_config.json vocab.txt; do
+            [ -s models/gdino/$f ] || curl -sfL -o models/gdino/$f https://huggingface.co/IDEA-Research/grounding-dino-tiny/resolve/main/$f; done
+          for f in config.json model.safetensors preprocessor_config.json; do
+            [ -s models/sam/$f ] || curl -sfL -o models/sam/$f https://huggingface.co/facebook/sam-vit-base/resolve/main/$f; done
       - name: Extract
-        env: { PYTHONPATH: "detectron2/projects/DensePose" }
+        env: { PYTHONPATH: "detectron2/projects/DensePose:src" }
         run: python src/extract.py --shard ${{ matrix.shard }} --shards ${{ inputs.shards }} --n-images ${{ inputs.n_images }} --out out
       - uses: actions/upload-artifact@v4
         with: { name: "shard-${{ matrix.shard }}", path: out, retention-days: 14 }

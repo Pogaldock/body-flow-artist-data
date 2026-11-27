@@ -11,6 +11,8 @@ Usage: python extract.py --shard K --shards N --n-images M --out out/
 import argparse, io, json, os, random, sys, time, urllib.request
 
 import cv2
+from skimage.feature import hessian_matrix, hessian_matrix_eigvals
+import tatmask
 import numpy as np
 import torch
 from PIL import Image, ImageOps
@@ -27,7 +29,11 @@ MAX_SIDE = 960
 STRIDE = 6          # sample every 6th pixel
 EDGE_BAND = 12      # ignore this many pixels inside the body outline (the silhouette edge is not ink)
 JAC_STEP = 3        # pixels between neighbours for the chart Jacobian
-INK_DARK = 0.10     # ink = at least this much darker than the local skin (0..1 luminance)
+GD = "models/gdino"; SAM = "models/sam"
+LINE_LO, LINE_HI = 0.015, 0.05
+INK_LO, INK_HI = 0.06, 0.15      # how much darker than the local skin the nearby ink must be   # ridge strength (luminance curvature x scale^2)
+EDGE_LO, EDGE_HI = 0.08, 0.30    # smoothed Sobel gradient energy
+HEAD_PARTS = (23, 24)  # DensePose head charts: faces are excluded (eyes and brows are not ink)
 
 
 def list_images():
@@ -83,48 +89,40 @@ def iuv_maps(pred, rgb):
     return I, U, V, len(out)
 
 
-def skin_around(rgb):
-    """Is the surrounding area skin-coloured? Median colour over ~60 px (so ink and seams drop out),
-    then a YCrCb skin range (Chai and Ngan 1999). Clothing edges such as waistbands and cuffs fail it."""
-    h, w = rgb.shape[:2]
-    small = cv2.resize(rgb, (max(8, w // 4), max(8, h // 4)), interpolation=cv2.INTER_AREA)
-    med = cv2.medianBlur(small, 15)
-    ycc = cv2.cvtColor(med, cv2.COLOR_RGB2YCrCb)
-    cr, cb = ycc[:, :, 1].astype(int), ycc[:, :, 2].astype(int)
-    # black-and-white photos carry no colour to test: keep everything there
-    if np.abs(cr - 128).mean() + np.abs(cb - 128).mean() < 4:
-        return np.ones((h, w), bool)
-    # widened range: dim light and tanned or dark skin; dark ink areas are rescued by dark-but-neutral colour
-    skin = (cr >= 128) & (cr <= 185) & (cb >= 70) & (cb <= 140)
-    y = ycc[:, :, 0].astype(int)
-    neutral_dark = (y < 90) & (np.abs(cr - 128) < 14) & (np.abs(cb - 128) < 14)
-    m = (skin | neutral_dark).astype(np.uint8)
-    return cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
-
-
-def strokes(rgb, I):
-    """Stroke direction (radians, image coords, y down), coherence weight and ink mask."""
+def strokes(rgb, I, tmask):
+    """Stroke direction (radians, image coords, y down) and weight, inside the tattoo mask only.
+    Thin dark lines: multi-scale Hessian ridge filter (dark on both sides), direction along the line.
+    Outlines of solid fills: coherent structure-tensor edges. The stronger of the two wins per pixel."""
     L = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255
-    body = I > 0
-    # local skin reference: median brightness of the body around each pixel (ink is a minority of pixels)
-    L8 = (L * 255).astype(np.uint8)
-    fill = np.where(body, L8, np.uint8(np.median(L8[body]) if body.any() else 128)).astype(np.uint8)
-    ref = cv2.medianBlur(fill, 31).astype(np.float32) / 255
-    ink = body & ((ref - L) > INK_DARK)
+    body = (I > 0) & ~np.isin(I, HEAD_PARTS)
     inner = cv2.erode(body.astype(np.uint8), np.ones((2 * EDGE_BAND + 1, 2 * EDGE_BAND + 1), np.uint8)) > 0
-    ink &= inner & skin_around(rgb)
-    near_ink = (cv2.dilate(ink.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & inner
+    # keep the tattoo's own outline: grow the mask a little before intersecting
+    gate = (cv2.dilate((tmask > 0).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) & inner
+    if not gate.any():
+        return np.zeros_like(L), np.zeros_like(L), gate
+    best = np.zeros_like(L); th_line = np.zeros_like(L)
+    for sg in (1.0, 1.8, 3.0):
+        H = hessian_matrix(L, sigma=sg, order="rc", use_gaussian_derivatives=True)
+        l1, l2 = hessian_matrix_eigvals(H); hrr, hrc, hcc = H
+        r = (sg * sg) * np.clip(l1, 0, None) * np.clip(1 - np.abs(l2) / (np.abs(l1) + 1e-9), 0, 1)
+        across = 0.5 * np.arctan2(2 * hrc, hcc - hrr)      # direction of the largest curvature (x = column)
+        upd = r > best; best = np.where(upd, r, best); th_line = np.where(upd, across + np.pi / 2, th_line)
+    # absolute contrast: a line must be clearly darker than its surroundings, whatever the photo
+    line = np.clip((best - LINE_LO) / (LINE_HI - LINE_LO), 0, 1)
     Ls = cv2.GaussianBlur(L, (0, 0), 1.2)
     gx = cv2.Sobel(Ls, cv2.CV_32F, 1, 0, ksize=3); gy = cv2.Sobel(Ls, cv2.CV_32F, 0, 1, ksize=3)
     jxx = cv2.GaussianBlur(gx * gx, (0, 0), 2.5); jxy = cv2.GaussianBlur(gx * gy, (0, 0), 2.5); jyy = cv2.GaussianBlur(gy * gy, (0, 0), 2.5)
-    tr = jxx + jyy + 1e-9
-    coh = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / tr
-    energy = np.sqrt(tr)
-    theta_grad = 0.5 * np.arctan2(2 * jxy, jxx - jyy)
-    theta = theta_grad + np.pi / 2                     # edges run perpendicular to the gradient
-    e_ref = np.percentile(energy[near_ink], 75) if near_ink.any() else 1.0
-    w = coh * np.clip(energy / (e_ref + 1e-9), 0, 1) * near_ink
-    return theta, w.astype(np.float32), ink
+    tr = jxx + jyy + 1e-9; coh = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / tr; en = np.sqrt(tr)
+    th_edge = 0.5 * np.arctan2(2 * jxy, jxx - jyy) + np.pi / 2
+    edge = coh * np.clip((en - EDGE_LO) / (EDGE_HI - EDGE_LO), 0, 1)
+    theta = np.where(line >= edge, th_line, th_edge)
+    # ink check: some pixel within 2 px must be clearly darker than the skin around it (ink, not hair or skin texture)
+    L8 = (L * 255).astype(np.uint8)
+    ref = cv2.medianBlur(L8, 31).astype(np.float32) / 255
+    darkest = cv2.erode(L, np.ones((5, 5), np.uint8))
+    inky = np.clip(((ref - darkest) - INK_LO) / (INK_HI - INK_LO), 0, 1)
+    w = np.maximum(line, 0.8 * edge) * inky * gate
+    return theta.astype(np.float32), w.astype(np.float32), gate
 
 
 def samples(I, U, V, theta, w):
@@ -150,10 +148,11 @@ def samples(I, U, V, theta, w):
 
 
 def debug_png(path, rgb, I, ink, smp):
+    ink = ink.astype(bool)
     vis = (rgb * 0.55).astype(np.uint8).copy()
     vis[I > 0] = (vis[I > 0] * 0.6 + np.array([40, 40, 90]) * 0.4).astype(np.uint8)
-    vis[ink] = (255, 210, 0)
-    sel = np.random.default_rng(0).permutation(len(smp["x"]))[:1500]
+    vis[ink] = (vis[ink] * 0.5 + np.array([0, 120, 0]) * 0.5).astype(np.uint8)   # green tint = tattoo mask used
+    sel = np.random.default_rng(0).permutation(len(smp["x"]))[:2500]
     for k in sel:
         x, y = int(smp["x"][k]), int(smp["y"][k])
         dx, dy = 5 * np.cos(smp["t"][k]), 5 * np.sin(smp["t"][k])
@@ -180,7 +179,8 @@ def main():
             I, U, V, npers = iuv_maps(pred, rgb)
             if not (I > 0).any():
                 stats.append(dict(file=f, persons=npers, body=0, ink=0, samples=0)); continue
-            theta, w, ink = strokes(rgb, I)
+            tm, boxes, _ = tatmask.tattoo_mask(Image.fromarray(rgb), GD, SAM)
+            theta, w, ink = strokes(rgb, I, tm)
             smp = samples(I, U, V, theta, w)
             for k in ("I", "U", "V", "du", "dv", "w", "det", "t", "J"):
                 cols[k].append(smp[k])
